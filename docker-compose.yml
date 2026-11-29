@@ -1,0 +1,18 @@
+services:
+  api:
+    build: .
+    image: badminton-tie-api:latest
+    container_name: badminton-tie-api
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: sqlite:////data/tie.db
+      TEAM_A: "Team A"
+      TEAM_B: "Team B"
+    volumes:
+      # Keep the SQLite file across container restarts/rebuilds.
+      - tie-data:/data
+    restart: unless-stopped
+
+volumes:
+  tie-data:
