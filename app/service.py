@@ -20,6 +20,15 @@ Rules implemented here:
   if the remaining vacancies can still be filled (backtracking).
 * If the vacancies cannot all be filled, every match with an unfilled vacancy
   is marked ``void`` (待裁决) and may not be started until adjudicated.
+* After a match finishes the referee registers its winner (and may later
+  correct it).  Every unregistered match — including finished legacy rows — is
+  treated as winnable by either team when enumerating possible tie outcomes.
+  Each outcome is the pair (team that reaches three wins first, match number of
+  that third win).  If every outcome has the same winner the tie is decided and
+  every not-yet-started match is paused; a correction that makes the winner
+  ambiguous again resumes them in the normal match order.  A result write and a
+  match start that race are applied in commit order, so the later one always
+  evaluates the state (and result version) left by the earlier one.
 
 All mutating operations run inside ``BEGIN IMMEDIATE`` transactions, so a
 withdrawal and a match start that race are applied in commit order: the later
@@ -38,6 +47,7 @@ from .db import TIE_ID, Matchup, Pick, Player, Slot, Tie
 
 MATCH_KINDS = {1: "singles", 2: "doubles", 3: "singles", 4: "doubles", 5: "singles"}
 SLOTS_PER_MATCH = {1: 1, 2: 2, 3: 1, 4: 2, 5: 1}
+WIN_TARGET = 3
 
 
 # ---------------------------------------------------------------------------
@@ -126,6 +136,8 @@ def match_view(match: Matchup, include_lineups: bool) -> dict:
         "verdict_note": match.verdict_note,
         "started_at": match.started_at,
         "finished_at": match.finished_at,
+        "winner_team": match.winner_team,
+        "result_version": match.result_version,
     }
     if include_lineups:
         data["lineups"] = {
@@ -140,18 +152,101 @@ def match_view(match: Matchup, include_lineups: bool) -> dict:
     return data
 
 
+def _team_display_name(tie: Tie, team: str) -> str:
+    return tie.team_a if team == "A" else tie.team_b
+
+
+def outcome_view(tie: Tie, outcome: tuple[str, int]) -> dict:
+    winner, third_win = outcome
+    return {
+        "winner_team": winner,
+        "winner_name": _team_display_name(tie, winner),
+        "third_win_match": third_win,
+    }
+
+
+def possible_outcomes(matches: list[Matchup]) -> list[tuple[str, int]]:
+    """Enumerate distinct (team that reaches 3 wins, match of its 3rd win).
+
+    Registered matches are fixed; every unregistered match (scheduled, live or
+    finished-but-unregistered) may be won by either team.  Outcomes are
+    de-duplicated and sorted by match number then team.
+    """
+    fixed: dict[int, str] = {}
+    open_nos: list[int] = []
+    for match in sorted(matches, key=lambda m: m.match_no):
+        if match.winner_team in ("A", "B"):
+            fixed[match.match_no] = match.winner_team
+        else:
+            open_nos.append(match.match_no)
+
+    seen: set[tuple[str, int]] = set()
+    for assignment in range(1 << len(open_nos)):
+        winners = dict(fixed)
+        for bit, no in enumerate(open_nos):
+            winners[no] = "A" if (assignment >> bit) & 1 == 0 else "B"
+        for team in ("A", "B"):
+            wins = [no for no in range(1, 6) if winners.get(no) == team]
+            if len(wins) >= WIN_TARGET:
+                seen.add((team, wins[WIN_TARGET - 1]))
+    return sorted(seen, key=lambda o: (o[1], o[0]))
+
+
+def decision_view(tie: Tie, matches: list[Matchup]) -> dict:
+    """Tie-level decision derived from the current, always-consistent state."""
+    outcomes = possible_outcomes(matches)
+    winner = outcomes[0][0] if outcomes and len({o[0] for o in outcomes}) == 1 else None
+    deciders = {o[1] for o in outcomes}
+    third_win = next(iter(deciders)) if len(deciders) == 1 else None
+    return {
+        "possible_outcomes": [outcome_view(tie, o) for o in outcomes],
+        "winner_team": winner,
+        "winner_name": _team_display_name(tie, winner) if winner else None,
+        "third_win_match": third_win,
+        "winner_confirmed": winner is not None,
+        # 决胜场唯一才标为已确定: the deciding match is confirmed exactly when
+        # every possible outcome shares the same third-win match number.  This
+        # does not require the winner itself to be known (e.g. 2-2 with only
+        # match 5 left: match 5 decides, whichever team wins it).
+        "decider_confirmed": third_win is not None,
+    }
+
+
 def tie_view(db, include_lineups: bool) -> dict:
     tie = get_tie(db)
     locked = is_locked(tie)
+    matches = _matchups(db)
+    decision = decision_view(tie, matches)
+    views = [match_view(m, include_lineups and locked) for m in matches]
+    _annotate_decider(views, decision)
     return {
         "team_a": tie.team_a,
         "team_b": tie.team_b,
         "status": tie.status,
         "sealed": {"A": bool(tie.sealed_a), "B": bool(tie.sealed_b)},
         "lineups_public": locked,
-        "matches": [match_view(m, include_lineups and locked) for m in _matchups(db)],
+        "matches": views,
+        "tie_decision": decision,
         "your_lineup": None,
     }
+
+
+def _annotate_decider(views: list[dict], decision: dict) -> list[dict]:
+    """Mark the (single, confirmed) deciding match, if there is one."""
+    decider = decision["third_win_match"]
+    for view in views:
+        view["is_decider"] = decider is not None and view["match_no"] == decider
+    return views
+
+
+def matches_with_decision(db, include_lineups: bool = True) -> tuple[list[dict], dict]:
+    """One consistent snapshot: match views plus the tie decision."""
+    matches = _matchups(db)
+    decision = decision_view(get_tie(db), matches)
+    views = _annotate_decider(
+        [match_view(m, include_lineups) for m in matches], decision
+    )
+    return views, decision
 
 
 def tie_view_for(db, caller: str | None) -> dict:
@@ -440,10 +535,12 @@ def withdraw_player(db, team: str, name: str) -> dict:
     db.flush()
 
     # A started match keeps its lineup.  Only not-yet-started slots where this
-    # player is the fielded player lose their occupant.
+    # player is the fielded player lose their occupant.  Paused matches have
+    # not started either (the tie winner is decided but a correction may yet
+    # reopen them), so they are treated like scheduled matches here.
     vacancies: list[Slot] = []
     for slot in _all_slots(db, team):
-        if slot.matchup.status != "scheduled":
+        if slot.matchup.status not in ("scheduled", "paused"):
             continue
         if slot.fielded_player_id != player.id:
             continue
@@ -492,6 +589,113 @@ def withdraw_player(db, team: str, name: str) -> dict:
         "voided_matches": voided,
         "matches": [match_view(m, True) for m in _matchups(db)],
     }
+
+
+# ---------------------------------------------------------------------------
+# results, tie decision and pause/resume
+# ---------------------------------------------------------------------------
+
+def _match_by_no(db, match_no: int) -> Matchup:
+    match = db.scalar(select(Matchup).where(Matchup.tie_id == TIE_ID, Matchup.match_no == match_no))
+    if match is None:
+        raise HTTPException(status_code=404, detail=f"match {match_no} not found")
+    return match
+
+
+def _check_version(match: Matchup, expected_version: int) -> None:
+    if match.result_version != expected_version:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"stale result_version for match {match.match_no}: "
+                f"expected {expected_version}, current {match.result_version}; "
+                "the stored result was left unchanged — re-read the tie and retry"
+            ),
+        )
+
+
+def _sync_pause_state(db) -> dict:
+    """Pause/resume not-yet-started matches from the current tie decision.
+
+    * winner confirmed (all possible outcomes agree)  -> every ``scheduled``
+      match becomes ``paused``;
+    * winner ambiguous again after a correction      -> every ``paused`` match
+      becomes ``scheduled`` (normal match order resumes).
+
+    ``void``, ``live`` and ``finished`` matches are never touched.  This is
+    idempotent and derived from the data, so concurrent writers that serialise
+    on the write lock each converge on the same state.
+    """
+    matches = _matchups(db)
+    decision = decision_view(get_tie(db), matches)
+    if decision["winner_confirmed"]:
+        # The tie is over: no sequence of wildcard results can change the
+        # winner, so every remaining scheduled match is a dead rubber and is
+        # paused.  (Because this is best-of-five, a unique winner already
+        # implies a unique third-win match, but the pause keys off the winner
+        # so it also holds if the outcome rules ever change.)
+        for match in matches:
+            if match.status == "scheduled":
+                match.status = "paused"
+    else:
+        for match in matches:
+            if match.status == "paused":
+                match.status = "scheduled"
+    db.flush()
+    return decision
+
+
+def _result_payload(db, match: Matchup, action: str) -> dict:
+    views, decision = matches_with_decision(db)
+    return {
+        "action": action,
+        "match_no": match.match_no,
+        "status": match.status,
+        "winner_team": match.winner_team,
+        "result_version": match.result_version,
+        "tie_decision": decision,
+        "matches": views,
+    }
+
+
+def register_result(db, match_no: int, winner: str, expected_version: int) -> dict:
+    """Register the winner of a finished match (first registration)."""
+    match = _match_by_no(db, match_no)
+    if match.status != "finished":
+        raise HTTPException(
+            status_code=409,
+            detail=f"match {match_no} is not finished; only a finished match can register a winner",
+        )
+    _check_version(match, expected_version)
+    if match.winner_team is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"match {match_no} already has a registered winner ({match.winner_team}); "
+                "use the correction endpoint to change it"
+            ),
+        )
+    match.winner_team = winner
+    match.result_version = match.result_version + 1
+    db.flush()
+    _sync_pause_state(db)
+    return _result_payload(db, match, "registered")
+
+
+def correct_result(db, match_no: int, winner: str, expected_version: int) -> dict:
+    """Correct or back-fill the winner (also works for legacy finished rows)."""
+    match = _match_by_no(db, match_no)
+    if match.status != "finished":
+        raise HTTPException(
+            status_code=409,
+            detail=f"match {match_no} is not finished; only a finished match can register a winner",
+        )
+    _check_version(match, expected_version)
+    match.winner_team = winner
+    match.result_version = match.result_version + 1
+    db.flush()
+    _sync_pause_state(db)
+    return _result_payload(db, match, "corrected")
 
 
 # ---------------------------------------------------------------------------
@@ -554,15 +758,24 @@ def start_match(db, match_no: int) -> dict:
             status_code=409,
             detail=f"match {match_no} is withheld (待裁决) because a lineup shortage could not be filled",
         )
+    if match.status == "paused":
+        raise HTTPException(
+            status_code=409,
+            detail=f"match {match_no} is paused: the tie winner is already decided by registered results",
+        )
 
     earlier = [
         m
         for m in _matchups(db)
-        if m.match_no < match_no and m.status in ("scheduled", "void")
+        if m.match_no < match_no and m.status in ("scheduled", "paused", "void")
     ]
     if earlier:
         blocked = earlier[0]
-        reason = "待裁决 (withheld)" if blocked.status == "void" else "not started yet"
+        reason = {
+            "void": "待裁决 (withheld)",
+            "paused": "paused (tie already decided)",
+            "scheduled": "not started yet",
+        }[blocked.status]
         raise HTTPException(
             status_code=409,
             detail=f"matches must start in order; match {blocked.match_no} is {reason}",
@@ -612,5 +825,14 @@ def reset_tie(db) -> None:
     tie.sealed_a = 0
     tie.sealed_b = 0
     for no, kind in MATCH_KINDS.items():
-        db.add(Matchup(tie_id=TIE_ID, match_no=no, kind=kind, status="scheduled"))
+        db.add(
+            Matchup(
+                tie_id=TIE_ID,
+                match_no=no,
+                kind=kind,
+                status="scheduled",
+                winner_team=None,
+                result_version=0,
+            )
+        )
     db.flush()

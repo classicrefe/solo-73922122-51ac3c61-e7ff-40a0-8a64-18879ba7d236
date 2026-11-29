@@ -147,3 +147,150 @@ def _players(db, team):
         from app.db import Player
 
         return list(s.scalars(select(Player).where(Player.team == team)))
+
+
+def _finish(client, match_no):
+    assert client.post(f"/api/matches/{match_no}/start").status_code == 200
+    assert client.post(f"/api/matches/{match_no}/finish").status_code == 200
+
+
+def test_result_commits_first_then_start_is_paused(client):
+    """A's third win is registered first; a start of match 4 that was waiting
+    then observes the decided tie and is rejected (paused)."""
+    seal_both(client)
+    db = client.app.state.db
+    for no in (1, 2):  # A leads 2-0
+        _finish(client, no)
+        assert (
+            client.post(
+                f"/api/matches/{no}/result", json={"winner": "A", "expected_version": 0}
+            ).status_code
+            == 200
+        )
+    _finish(client, 3)  # finished but not yet registered -> tie not decided
+
+    entered = threading.Event()
+    release = threading.Event()
+    outcome: dict = {}
+
+    def register_third():
+        with db.write_session() as s:
+            service.register_result(s, 3, "A", 0)
+            entered.set()
+            release.wait(10)
+
+    def start_second():
+        entered.wait(10)
+        try:
+            with db.write_session() as s:
+                service.start_match(s, 4)
+            outcome["status"] = "started"
+        except HTTPException as exc:
+            outcome["status"] = exc.status_code
+            outcome["detail"] = exc.detail
+
+    t1 = threading.Thread(target=register_third)
+    t2 = threading.Thread(target=start_second)
+    t1.start()
+    t2.start()
+    entered.wait(10)
+    release.set()
+    t1.join(10)
+    t2.join(10)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    assert outcome["status"] == 409
+    assert "paused" in outcome["detail"]
+    assert client.get("/api/tie").json()["matches"][3]["status"] == "paused"
+
+
+def test_start_commits_first_then_result_leaves_live_match_alone(client):
+    """Match 4 goes live first; a later registration that decides the tie only
+    pauses the still-scheduled match 5, never the live match 4."""
+    seal_both(client)
+    db = client.app.state.db
+    for no in (1, 2):
+        _finish(client, no)
+        assert (
+            client.post(
+                f"/api/matches/{no}/result", json={"winner": "A", "expected_version": 0}
+            ).status_code
+            == 200
+        )
+    _finish(client, 3)
+
+    entered = threading.Event()
+    release = threading.Event()
+    outcome: dict = {}
+
+    def start_first():
+        with db.write_session() as s:
+            service.start_match(s, 4)
+            entered.set()
+            release.wait(10)
+
+    def register_second():
+        entered.wait(10)
+        with db.write_session() as s:
+            outcome["result"] = service.register_result(s, 3, "A", 0)
+
+    t1 = threading.Thread(target=start_first)
+    t2 = threading.Thread(target=register_second)
+    t1.start()
+    t2.start()
+    entered.wait(10)
+    release.set()
+    t1.join(10)
+    t2.join(10)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    assert outcome["result"]["tie_decision"]["winner_team"] == "A"
+    body = client.get("/api/tie").json()
+    assert body["matches"][3]["status"] == "live"  # already started, untouched
+    assert body["matches"][4]["status"] == "paused"
+    # The live match can still finish and register normally.
+    assert client.post("/api/matches/4/finish").status_code == 200
+    assert (
+        client.post(
+            "/api/matches/4/result", json={"winner": "A", "expected_version": 0}
+        ).status_code
+        == 200
+    )
+
+
+def test_concurrent_corrections_with_same_version_only_one_wins(client):
+    seal_both(client)
+    _finish(client, 1)
+    assert (
+        client.post(
+            "/api/matches/1/result", json={"winner": "A", "expected_version": 0}
+        ).status_code
+        == 200
+    )
+
+    db = client.app.state.db
+    results = []
+    lock = threading.Lock()
+
+    def attempt(winner):
+        try:
+            with db.write_session() as s:
+                service.correct_result(s, 1, winner, 1)
+            with lock:
+                results.append(("ok", winner))
+        except HTTPException as exc:
+            with lock:
+                results.append((exc.status_code, winner))
+
+    threads = [threading.Thread(target=attempt, args=(w,)) for w in ("A", "B")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+
+    # Both read version 1; the one that commits second sees version 2 and is
+    # rejected, so exactly one correction is applied.
+    assert sorted(str(r[0]) for r in results) == ["409", "ok"]
+    m1 = client.get("/api/tie").json()["matches"][0]
+    assert m1["result_version"] == 2
+    assert m1["winner_team"] == next(w for status, w in results if status == "ok")

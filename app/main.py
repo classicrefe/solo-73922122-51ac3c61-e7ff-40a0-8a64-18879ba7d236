@@ -11,7 +11,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Path
 
 from . import service
 from .db import Database
-from .schemas import LineupIn, WithdrawIn
+from .schemas import LineupIn, ResultIn, WithdrawIn
 
 
 def create_app(database: Database | None = None) -> FastAPI:
@@ -32,6 +32,9 @@ def create_app(database: Database | None = None) -> FastAPI:
             "- 双方封单前，只能凭 `X-Team` 请求头查看本队名单；双方封单后名单公开。\n"
             "- 封单后裁判可按场序开打（`/api/matches/{n}/start`）、登记每队至多一人退赛"
             "（`/api/teams/{team}/withdraw`）并自动按规则补位。\n"
+            "- 完赛后登记胜方（`POST /api/matches/{n}/result`），可带版本更正"
+            "（`PATCH /api/matches/{n}/result`）；`GET /api/tie` 返回各场胜方、成绩版本与"
+            "可能的团体赛结局。胜队唯一时未开打的场暂停，改判后又恢复。\n"
             "- `X-Team` 取值为 `A` 或 `B`。"
         ),
     )
@@ -145,7 +148,7 @@ def create_app(database: Database | None = None) -> FastAPI:
         session: WriteDB,
     ):
         result = service.start_match(session, match_no)
-        result["matches"] = [service.match_view(m, True) for m in service.list_matchups(session)]
+        result["matches"], result["tie_decision"] = service.matches_with_decision(session)
         return result
 
     @app.post("/api/matches/{match_no}/finish", tags=["referee"], summary="Mark a live match finished")
@@ -154,8 +157,32 @@ def create_app(database: Database | None = None) -> FastAPI:
         session: WriteDB,
     ):
         result = service.finish_match(session, match_no)
-        result["matches"] = [service.match_view(m, True) for m in service.list_matchups(session)]
+        result["matches"], result["tie_decision"] = service.matches_with_decision(session)
         return result
+
+    @app.post(
+        "/api/matches/{match_no}/result",
+        tags=["referee"],
+        summary="Register the winner of a finished match (登记胜方)",
+    )
+    def register_result(
+        match_no: Annotated[int, Path(ge=1, le=5)],
+        payload: ResultIn,
+        session: WriteDB,
+    ):
+        return service.register_result(session, match_no, payload.winner, payload.expected_version)
+
+    @app.patch(
+        "/api/matches/{match_no}/result",
+        tags=["referee"],
+        summary="Correct a registered result (更正胜方，含旧库补录)",
+    )
+    def correct_result(
+        match_no: Annotated[int, Path(ge=1, le=5)],
+        payload: ResultIn,
+        session: WriteDB,
+    ):
+        return service.correct_result(session, match_no, payload.winner, payload.expected_version)
 
     @app.post("/api/admin/reset", tags=["admin"], summary="Reset the tie (demo helper)")
     def reset(session: WriteDB):

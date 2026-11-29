@@ -77,10 +77,22 @@ class Matchup(Base):
     kind = Column(String(16), nullable=False)
     # scheduled -> live -> finished.
     # void = 待裁决: withheld because a shortage could not be filled.
+    # paused = 已暂停: the team tie is already decided by registered results, so
+    #          this not-yet-started match is no longer played.  If a later
+    #          correction makes the winner ambiguous again it returns to
+    #          scheduled.
     status = Column(String(16), nullable=False, default="scheduled")
     verdict_note = Column(String(255), nullable=True)
     started_at = Column(String(32), nullable=True)
     finished_at = Column(String(32), nullable=True)
+    # Registered winner ("A"/"B").  NULL means the result has not been
+    # registered; for outcome calculations such a match is treated as winnable
+    # by either team.  Legacy databases may have finished matches with NULL.
+    winner_team = Column(String(1), nullable=True)
+    # Optimistic concurrency token for the registered result.  Every
+    # registration/correction must send the version it read back and the value
+    # is incremented on success, so a stale writer is rejected.
+    result_version = Column(Integer, nullable=False, default=0, server_default="0")
 
     tie = relationship("Tie", back_populates="matchups")
     slots = relationship("Slot", back_populates="matchup", cascade="all, delete-orphan")
@@ -196,8 +208,9 @@ class Database:
             s.close()
 
     def init(self) -> None:
-        """Create tables and seed the single tie on first start."""
+        """Create tables, apply lightweight migrations, seed the tie."""
         Base.metadata.create_all(bind=self.engine)
+        self._migrate()
         with self.session() as db:
             if db.get(Tie, TIE_ID) is not None:
                 return
@@ -215,3 +228,24 @@ class Database:
             for idx, kind in enumerate(MATCH_KINDS, start=1):
                 db.add(Matchup(tie_id=TIE_ID, match_no=idx, kind=kind, status="scheduled"))
             db.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after the original schema to old databases.
+
+        Kept deliberately small: the project ships a single SQLite file and only
+        needs additive changes.  ``create_all`` never alters existing tables, so
+        an old database that predates result registration would otherwise lack
+        the winner/version columns.
+        """
+        with self.engine.begin() as conn:
+            existing = {
+                row[1] for row in conn.exec_driver_sql("PRAGMA table_info(matchups)")
+            }
+            if not existing:  # pragma: no cover - create_all always made it
+                return
+            if "winner_team" not in existing:
+                conn.exec_driver_sql("ALTER TABLE matchups ADD COLUMN winner_team VARCHAR(1)")
+            if "result_version" not in existing:
+                conn.exec_driver_sql(
+                    "ALTER TABLE matchups ADD COLUMN result_version INTEGER NOT NULL DEFAULT 0"
+                )

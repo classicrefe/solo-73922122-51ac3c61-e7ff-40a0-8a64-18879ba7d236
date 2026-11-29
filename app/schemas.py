@@ -88,6 +88,26 @@ class WithdrawIn(BaseModel):
         return _clean(v)
 
 
+class ResultIn(BaseModel):
+    """Register or correct a finished match's winner.
+
+    ``expected_version`` is the match's ``result_version`` as returned by the
+    latest query.  If another write has changed the result since then, the
+    request is rejected and the stored result is left untouched.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"winner": "A", "expected_version": 0}}
+    )
+
+    winner: TeamCode = Field(..., description="Match winner: A or B")
+    expected_version: int = Field(
+        ...,
+        ge=0,
+        description="result_version read from the match; stale values are rejected",
+    )
+
+
 class StartIn(BaseModel):
     match_no: int = Field(..., ge=1, le=5)
 
